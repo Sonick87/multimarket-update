@@ -498,17 +498,40 @@ def loop():
     """켜 둔 동안 1분마다 서버 요청을 확인해 「지금 찾기」 직후 바로 조회합니다. 같은 PC에서 두 개가 동시에 돌지 않게 잠금을 겁니다."""
     import socket
     lock = socket.socket()
-    try:
-        lock.bind(("127.0.0.1", 47831))
-    except OSError:
+    bound = False
+    for _ in range(10):   # 스스로 다시 시작한 경우 앞 프로그램이 잠금을 놓을 때까지 잠깐 기다림
+        try:
+            lock.bind(("127.0.0.1", 47831)); bound = True; break
+        except OSError:
+            time.sleep(2)
+    if not bound:
         log("이미 다른 조회 프로그램이 실행 중이라 이 실행은 끝냅니다")
         return 0
     log("상주 모드 시작: 1분마다 서버 요청을 확인합니다")
+    me = os.path.abspath(__file__)
+    try:
+        mt0 = os.path.getmtime(me)
+    except OSError:
+        mt0 = 0
     while True:
         try:
             main()
         except Exception as ex:
             log("오류:", ex)
+        try:   # 이 파일이 새 버전으로 바뀌면(설치 파일·업데이트가 덮어쓴 경우) 문법을 확인한 뒤 스스로 다시 시작
+            if mt0 and os.path.getmtime(me) != mt0:
+                import py_compile, subprocess, tempfile
+                py_compile.compile(me, cfile=os.path.join(tempfile.gettempdir(), "mm_nl_check.pyc"), doraise=True)
+                log("프로그램 파일이 새 버전으로 바뀌어 스스로 다시 시작합니다")
+                lock.close()
+                subprocess.Popen([sys.executable, me] + [a for a in sys.argv[1:] if a != "--now"], close_fds=True)
+                return 0
+        except Exception as ex:
+            log("새 버전 확인 실패(지금 버전으로 계속):", ex)
+            try:
+                mt0 = os.path.getmtime(me)
+            except OSError:
+                pass
         if "--now" in sys.argv:
             sys.argv.remove("--now")   # 처음 한 번만 바로 조회
         time.sleep(float(os.environ.get("LOOP_SECS", 60)))
