@@ -226,6 +226,27 @@ def hhmm(ts):
 TREND_GEOS = [("KR", "구글 트렌드 · 한국", True), ("US", "구글 트렌드 · 미국", False), ("JP", "구글 트렌드 · 일본", False), ("GB", "구글 트렌드 · 영국", False),
               ("DE", "구글 트렌드 · 독일", False), ("FR", "구글 트렌드 · 프랑스", False)]
 
+SNX = "https://snxbest.naver.com/keyword/best?sortType=KEYWORD_POPULAR&periodType=DAILY&ageType=ALL&categoryId="
+SNX_CATS = [("A", "전체"), ("50000000", "패션의류"), ("50000001", "패션잡화"), ("50000002", "화장품/미용"), ("50000003", "디지털/가전"), ("50000004", "가구/인테리어"),
+            ("50000005", "출산/육아"), ("50000006", "식품"), ("50000007", "스포츠/레저"), ("50000008", "생활/건강"), ("50000009", "여가/생활편의")]
+
+def snx_items(html):
+    """네이버 쇼핑 베스트(인기 키워드) 페이지의 inline 데이터에서 rankData 목록을 읽음. (항목, 기준일)"""
+    t = html.replace('\\"', '"')
+    i = t.find('"rankData":[')
+    if i < 0:
+        return [], ""
+    arr, _ = json.JSONDecoder().raw_decode(t[i + len('"rankData":'):])
+    out, sync = [], ""
+    for r in arr:
+        if not isinstance(r, dict) or not r.get("title"):
+            continue
+        sync = sync or str(r.get("syncDate") or "")
+        note = " ".join(x for x in [str(r.get("subTitle") or r.get("catNm2") or ""), {"NEW": "신규", "UP": "상승", "DOWN": "하락"}.get(r.get("status"), "")] if x)
+        out.append({"kw": str(r["title"]), "note": note, "rank": int(r.get("rank") or len(out) + 1)})
+    out.sort(key=lambda d: d["rank"])
+    return out, sync
+
 def trend_job(token):
     """구글 트렌드 일간 인기 검색어(공개 RSS)를 나라별로 읽어 서버에 올림"""
     import xml.etree.ElementTree as ET
@@ -249,6 +270,20 @@ def trend_job(token):
         if items:
             srcs["google_" + geo.lower()] = {"label": label, "kr": kr, "items": items}
         time.sleep(random.uniform(*GAP))
+    for cid, cname in SNX_CATS:   # 네이버 쇼핑 베스트: 지금 한국에서 많이 찾는 상품 키워드 순위(공개 페이지, 분야별)
+        try:
+            items, sync = snx_items(get(SNX + cid))
+        except urllib.error.HTTPError as ex:
+            log("네이버 베스트 조회 실패", cname, ex.code)
+            if ex.code in BLOCK:
+                break
+            continue
+        except Exception as ex:
+            log("네이버 베스트 조회 실패", cname, ex); continue
+        if items:
+            d = f"{sync[:4]}-{sync[4:6]}-{sync[6:]}" if len(sync) == 8 else ""
+            srcs["snx_" + cid] = {"label": f"네이버 쇼핑 베스트 · {cname}" + (f" ({d} 기준)" if d else ""), "kr": True, "items": items[:100]}
+        time.sleep(random.uniform(8, 12))
     if not srcs:
         return
     r = urllib.request.Request(SERVER + "/api/trends", data=json.dumps({"sources": srcs}, ensure_ascii=False).encode("utf-8"),
