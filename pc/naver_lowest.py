@@ -230,6 +230,8 @@ SNX = "https://snxbest.naver.com/keyword/best?sortType=KEYWORD_POPULAR&periodTyp
 SNX_CATS = [("A", "전체"), ("50000000", "패션의류"), ("50000001", "패션잡화"), ("50000002", "화장품/미용"), ("50000003", "디지털/가전"), ("50000004", "가구/인테리어"),
             ("50000005", "출산/육아"), ("50000006", "식품"), ("50000007", "스포츠/레저"), ("50000008", "생활/건강"), ("50000009", "여가/생활편의")]
 
+SNX_SUB_MAX = 40   # 세부 분야 최대 개수(요청 사이 8~12초 → 약 7분)
+
 def snx_items(html):
     """네이버 쇼핑 베스트(인기 키워드) 페이지의 inline 데이터에서 rankData 목록을 읽음. (항목, 기준일)"""
     t = html.replace('\\"', '"')
@@ -238,12 +240,16 @@ def snx_items(html):
         return [], ""
     arr, _ = json.JSONDecoder().raw_decode(t[i + len('"rankData":'):])
     out, sync = [], ""
+    snx_items.subs = []   # 이 목록에 나온 2단계 분야(catId2, 이름) — 더 세부 분야 순위를 읽는 데 씀
     for r in arr:
         if not isinstance(r, dict) or not r.get("title"):
             continue
         sync = sync or str(r.get("syncDate") or "")
         note = " ".join(x for x in [str(r.get("subTitle") or r.get("catNm2") or ""), {"NEW": "신규", "UP": "상승", "DOWN": "하락"}.get(r.get("status"), "")] if x)
         out.append({"kw": str(r["title"]), "note": note, "rank": int(r.get("rank") or len(out) + 1)})
+        c2 = str(r.get("catId2") or "")
+        if c2 and c2.isdigit() and all(c2 != x[0] for x in snx_items.subs):
+            snx_items.subs.append((c2, str(r.get("catNm1") or "") + ">" + str(r.get("catNm2") or "")))
     out.sort(key=lambda d: d["rank"])
     return out, sync
 
@@ -270,9 +276,13 @@ def trend_job(token):
         if items:
             srcs["google_" + geo.lower()] = {"label": label, "kr": kr, "items": items}
         time.sleep(random.uniform(*GAP))
+    subs = []
     for cid, cname in SNX_CATS:   # 네이버 쇼핑 베스트: 지금 한국에서 많이 찾는 상품 키워드 순위(공개 페이지, 분야별)
         try:
             items, sync = snx_items(get(SNX + cid))
+            for sc in snx_items.subs:
+                if all(sc[0] != x[0] for x in subs) and sc[0] not in [c for c, _ in SNX_CATS]:
+                    subs.append(sc)
         except urllib.error.HTTPError as ex:
             log("네이버 베스트 조회 실패", cname, ex.code)
             if ex.code in BLOCK:
@@ -284,11 +294,34 @@ def trend_job(token):
             d = f"{sync[:4]}-{sync[4:6]}-{sync[6:]}" if len(sync) == 8 else ""
             srcs["snx_" + cid] = {"label": f"네이버 쇼핑 베스트 · {cname}" + (f" ({d} 기준)" if d else ""), "kr": True, "items": items[:100]}
         time.sleep(random.uniform(8, 12))
+    def post(sr):
+        r = urllib.request.Request(SERVER + "/api/trends", data=json.dumps({"sources": sr}, ensure_ascii=False).encode("utf-8"),
+                                   headers={"X-PC-Token": token, "Content-Type": "application/json"})
+        log("트렌드 올림:", {k: len(v["items"]) for k, v in sr.items()}, urllib.request.urlopen(r, timeout=30).read().decode("utf-8", "replace")[:60])
     if not srcs:
         return
-    r = urllib.request.Request(SERVER + "/api/trends", data=json.dumps({"sources": srcs}, ensure_ascii=False).encode("utf-8"),
-                               headers={"X-PC-Token": token, "Content-Type": "application/json"})
-    log("트렌드 올림:", {k: len(v["items"]) for k, v in srcs.items()}, urllib.request.urlopen(r, timeout=30).read().decode("utf-8", "replace")[:60])
+    post(srcs)   # 먼저 올려서 화면에 바로 보이게 함
+    # 분야별 API는 20위까지만 주므로, 세부 분야(2단계)도 읽어 합쳐서 100위 이상을 만듦. 막히면 바로 멈춤.
+    more, done = {}, 0
+    for cid2, cname2 in subs[:SNX_SUB_MAX]:
+        try:
+            items, sync = snx_items(get(SNX + cid2))
+        except urllib.error.HTTPError as ex:
+            log("네이버 베스트 세부분야 조회 실패", cname2, ex.code)
+            if ex.code in BLOCK:
+                break
+            continue
+        except Exception as ex:
+            log("네이버 베스트 세부분야 조회 실패", cname2, ex); continue
+        if items:
+            more["snx_" + cid2] = {"label": "네이버 쇼핑 베스트 · " + cname2, "kr": True, "items": items[:100]}
+        done += 1
+        time.sleep(random.uniform(8, 12))
+        if len(more) >= 10:
+            post(more); more = {}
+    if more:
+        post(more)
+    log("세부분야 읽음:", done, "/", min(len(subs), SNX_SUB_MAX))
 
 def rank_job(token, st):
     """서버의 「순위 안 상품 찾기」 요청: 품목마다 네이버 쇼핑 검색 결과(네이버 랭킹순, 광고 제외)를 읽어 순위·상품명·가격을 서버에 올림.
