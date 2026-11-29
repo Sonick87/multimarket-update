@@ -223,12 +223,63 @@ def post(token, payload):
 def hhmm(ts):
     return time.strftime("%m-%d %H:%M", time.localtime(ts))
 
+def rank_job(token, st):
+    """서버의 「순위 안 상품 찾기」 요청: 품목마다 네이버 쇼핑 검색 결과(네이버 랭킹순, 광고 제외)를 읽어 순위·상품명·가격을 서버에 올림.
+    한 번에 한 페이지(약 40개)만 읽으므로 그 안의 순위만 알 수 있음. 막히면 3시간 쉼."""
+    try:
+        req = json.loads(get(SERVER + "/api/rank_req", {"X-PC-Token": token}) or "{}")
+    except Exception as ex:
+        log("순위 요청 확인 실패:", ex); return
+    kws = req.get("kws") or []
+    if not kws:
+        return
+    if st["blocked"].get("naver", 0) > time.time():
+        log("순위 조회: 네이버가 쉬는 중이라 건너뜁니다"); return
+    log(f"순위 조회 요청: {req.get('lo')}~{req.get('hi')}위, 품목 {len(kws)}개")
+    for kw in kws[:6]:
+        try:
+            html = get(NAVER + urllib.parse.quote(kw))
+        except urllib.error.HTTPError as ex:
+            if ex.code in BLOCK:
+                st["blocked"]["naver"] = time.time() + BLOCK_HOURS * 3600; save_state(st)
+                log("순위 조회: 네이버 막힘", ex.code); return
+            log("순위 조회 오류", kw, ex.code); continue
+        except Exception as ex:
+            log("순위 조회 오류", kw, ex); continue
+        if blocked_page("naver", html):
+            st["blocked"]["naver"] = time.time() + BLOCK_HOURS * 3600; save_state(st)
+            log("순위 조회: 네이버 캡차"); return
+        items, rank = [], 0
+        for seg in html.split('"cardType":"')[1:]:
+            if '"sourceType":"AD"' in seg[:3000]:
+                continue
+            m = re.search(r'"discountedSalePrice":"?(\d[\d,]*)"?', seg) or re.search(r'"salePrice":"?(\d[\d,]*)"?', seg)
+            nm = re.search(r'"productName":"(.*?)"', seg)
+            if not m or not nm:
+                continue
+            v = int(m.group(1).replace(",", ""))
+            if v < 100:
+                continue
+            rank += 1
+            items.append({"rank": rank, "name": nm.group(1), "price": v})
+        try:
+            r = urllib.request.Request(SERVER + "/api/rank_res", data=json.dumps({"t": req.get("t"), "keyword": kw, "items": items, "seen": rank}, ensure_ascii=False).encode("utf-8"),
+                                       headers={"X-PC-Token": token, "Content-Type": "application/json"})
+            log("순위 올림:", kw, len(items), urllib.request.urlopen(r, timeout=30).read().decode("utf-8", "replace")[:80])
+        except Exception as ex:
+            log("순위 올리기 실패:", ex)
+        time.sleep(random.uniform(*NAVER_GAP))
+
 def main():
     try:
         token = open(os.path.join(HERE, "pc_token.txt"), encoding="utf-8").read().strip()
     except Exception:
         log("pc_token.txt 가 없습니다"); return 2
     st = load_state()
+    try:
+        rank_job(token, st)
+    except Exception as ex:
+        log("순위 조회 오류:", ex)
     now = time.time()
     names = {k: n for k, n, _ in SOURCES}
     def active():
