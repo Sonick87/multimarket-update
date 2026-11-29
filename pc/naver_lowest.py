@@ -223,6 +223,38 @@ def post(token, payload):
 def hhmm(ts):
     return time.strftime("%m-%d %H:%M", time.localtime(ts))
 
+TREND_GEOS = [("KR", "구글 트렌드 · 한국", True), ("US", "구글 트렌드 · 미국", False), ("JP", "구글 트렌드 · 일본", False), ("GB", "구글 트렌드 · 영국", False),
+              ("DE", "구글 트렌드 · 독일", False), ("FR", "구글 트렌드 · 프랑스", False)]
+
+def trend_job(token):
+    """구글 트렌드 일간 인기 검색어(공개 RSS)를 나라별로 읽어 서버에 올림"""
+    import xml.etree.ElementTree as ET
+    srcs = {}
+    for geo, label, kr in TREND_GEOS:
+        try:
+            xml = get("https://trends.google.com/trending/rss?geo=" + geo)
+            root = ET.fromstring(xml.encode("utf-8"))
+        except Exception as ex:
+            log("트렌드 조회 실패", geo, ex); continue
+        items = []
+        for it in root.iter("item"):
+            t = (it.findtext("title") or "").strip()
+            if not t:
+                continue
+            traffic = ""
+            for ch in it:
+                if ch.tag.endswith("approx_traffic"):
+                    traffic = (ch.text or "").strip()
+            items.append({"kw": t, "note": ("검색 " + traffic) if traffic else ""})
+        if items:
+            srcs["google_" + geo.lower()] = {"label": label, "kr": kr, "items": items}
+        time.sleep(random.uniform(*GAP))
+    if not srcs:
+        return
+    r = urllib.request.Request(SERVER + "/api/trends", data=json.dumps({"sources": srcs}, ensure_ascii=False).encode("utf-8"),
+                               headers={"X-PC-Token": token, "Content-Type": "application/json"})
+    log("트렌드 올림:", {k: len(v["items"]) for k, v in srcs.items()}, urllib.request.urlopen(r, timeout=30).read().decode("utf-8", "replace")[:60])
+
 def rank_job(token, st):
     """서버의 「순위 안 상품 찾기」 요청: 품목마다 네이버 쇼핑 검색 결과(네이버 랭킹순, 광고 제외)를 읽어 순위·상품명·가격을 서버에 올림.
     한 번에 한 페이지(약 40개)만 읽으므로 그 안의 순위만 알 수 있음. 막히면 3시간 쉼."""
@@ -230,6 +262,11 @@ def rank_job(token, st):
         req = json.loads(get(SERVER + "/api/rank_req", {"X-PC-Token": token}) or "{}")
     except Exception as ex:
         log("순위 요청 확인 실패:", ex); return
+    if req.get("trend"):
+        try:
+            trend_job(token)
+        except Exception as ex:
+            log("트렌드 오류:", ex)
     kws = req.get("kws") or []
     if not kws:
         return
